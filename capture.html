@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>촬영 | 인생네컷 미니</title>
+  <link rel="stylesheet" href="./capture.css" />
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <a class="ghostLink" href="./index.html">← 홈</a>
+      <div class="topbarTitle">
+        <div class="kicker">Mini Photo Booth</div>
+        <div class="headline">자동촬영 인생네컷</div>
+      </div>
+      <span class="pill" id="pill">대기중</span>
+    </header>
+
+    <section class="card">
+      <div class="stage">
+        <div class="videoFrame">
+          <video id="video" playsinline muted></video>
+
+          <!-- 중앙 카운트다운/안내 오버레이 -->
+          <div class="overlay" id="overlay" aria-hidden="true">
+            <div class="overlayInner">
+              <div class="big" id="overlayBig">3</div>
+              <div class="small" id="overlaySmall">자동촬영을 시작합니다</div>
+            </div>
+          </div>
+
+          <!-- 상단 배지 -->
+          <div class="badge" id="badge">카메라 권한을 허용해 주세요</div>
+
+          <!-- 하단 미세 안내 -->
+          <div class="micro" id="micro">
+            iPhone은 Safari에서 가장 안정적입니다. (GitHub Pages HTTPS 권장)
+          </div>
+        </div>
+
+        <div class="controls">
+          <button class="btn" id="btnStart">카메라 시작</button>
+          <button class="btn" id="btnSwitch" disabled>전/후면</button>
+
+          <div class="spacer"></div>
+
+          <button class="btn primary" id="btnAuto" disabled>자동촬영(8장)</button>
+          <button class="btn" id="btnShot" disabled>수동촬영</button>
+          <button class="btn danger" id="btnReset" disabled>초기화</button>
+        </div>
+
+        <div class="status">
+          <div class="statusLine" id="statusText">촬영 0 / 8 · 선택 0 / 4</div>
+          <div class="bar">
+            <div class="barFill" id="barFill" style="width:0%"></div>
+          </div>
+          <div class="hint" id="hintText">카메라 시작 후 자동촬영을 눌러주세요.</div>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="pick">
+        <div class="pickHeader">
+          <div class="pickTitle">사진 선택 (4장)</div>
+          <div class="pickSub">8장 촬영이 끝나면 아래에서 4장을 고를 수 있어요.</div>
+        </div>
+
+        <div class="thumbGrid" id="thumbGrid"></div>
+
+        <div class="actions">
+          <button class="btn primary" id="btnMake" disabled>합성하기</button>
+          <button class="btn" id="btnSave" disabled>저장하기</button>
+        </div>
+
+        <div class="result" id="result">
+          <div class="resultBox">
+            <img id="resultImg" alt="result" />
+          </div>
+          <div class="resultHint" id="resultHint"></div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>© mini-photo-booth</span>
+    </footer>
+
+    <!-- 내부 처리용 캔버스 -->
+    <canvas id="capCanvas" class="hidden"></canvas>
+    <canvas id="outCanvas" class="hidden"></canvas>
+  </main>
+
+  <script>
+    // ===== DOM =====
+    const video = document.getElementById('video');
+    const badge = document.getElementById('badge');
+    const micro = document.getElementById('micro');
+    const pill = document.getElementById('pill');
+
+    const overlay = document.getElementById('overlay');
+    const overlayBig = document.getElementById('overlayBig');
+    const overlaySmall = document.getElementById('overlaySmall');
+
+    const btnStart = document.getElementById('btnStart');
+    const btnSwitch = document.getElementById('btnSwitch');
+    const btnAuto = document.getElementById('btnAuto');
+    const btnShot = document.getElementById('btnShot');
+    const btnReset = document.getElementById('btnReset');
+
+    const statusText = document.getElementById('statusText');
+    const hintText = document.getElementById('hintText');
+    const barFill = document.getElementById('barFill');
+
+    const grid = document.getElementById('thumbGrid');
+    const btnMake = document.getElementById('btnMake');
+    const btnSave = document.getElementById('btnSave');
+
+    const result = document.getElementById('result');
+    const resultImg = document.getElementById('resultImg');
+    const resultHint = document.getElementById('resultHint');
+
+    const capCanvas = document.getElementById('capCanvas');
+    const outCanvas = document.getElementById('outCanvas');
+
+    // ===== State =====
+    const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent);
+    let stream = null;
+    let facingMode = 'user';        // 'user' | 'environment'
+    let shots = [];                 // dataURL[8]
+    let selected = new Map();       // index -> order(1..4)
+    let resultBlobUrl = null;
+    let autoRunning = false;
+
+    // ===== Utils =====
+    const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+
+    function setPill(text, kind='idle'){
+      pill.textContent = text;
+      pill.dataset.kind = kind;
+    }
+    function setBadge(text){ badge.textContent = text; }
+    function showOverlay(bigText, smallText){
+      overlayBig.textContent = bigText;
+      overlaySmall.textContent = smallText || '';
+      overlay.classList.add('show');
+    }
+    function hideOverlay(){
+      overlay.classList.remove('show');
+    }
+
+    function stopStream(){
+      if(stream){
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+    }
+
+    function clearResult(){
+      if(resultBlobUrl){
+        URL.revokeObjectURL(resultBlobUrl);
+        resultBlobUrl = null;
+      }
+      resultImg.removeAttribute('src');
+      result.classList.remove('show');
+      resultHint.textContent = '';
+      btnSave.disabled = true;
+    }
+
+    function updateUI(){
+      // progress
+      const shotPct = Math.round((shots.length / 8) * 100);
+      barFill.style.width = `${shotPct}%`;
+
+      statusText.textContent = `촬영 ${shots.length} / 8 · 선택 ${selected.size} / 4`;
+
+      btnReset.disabled = (shots.length === 0 && selected.size === 0 && !resultBlobUrl);
+      btnMake.disabled = !(shots.length === 8 && selected.size === 4);
+
+      // 촬영이 끝나기 전엔 선택 안내 고정
+      if(shots.length < 8){
+        hintText.textContent = stream
+          ? `자동촬영을 누르면 8장이 연속으로 찍힙니다. (현재 ${shots.length}/8)`
+          : '카메라 시작 후 자동촬영을 눌러주세요.';
+      }else{
+        hintText.textContent = '아래에서 4장을 선택한 뒤 합성하기를 눌러주세요.';
+      }
+    }
+
+    function resetAll(){
+      shots = [];
+      selected.clear();
+      clearResult();
+      renderThumbs();
+      updateUI();
+
+      if(stream){
+        setPill(facingMode === 'user' ? '전면 카메라' : '후면 카메라', 'ok');
+        setBadge('자동촬영을 눌러 시작하세요');
+      }else{
+        setPill('대기중', 'idle');
+        setBadge('카메라 권한을 허용해 주세요');
+      }
+    }
+
+    function setButtonsForCamera(on){
+      btnStart.disabled = on;
+      btnSwitch.disabled = !on;
+      btnAuto.disabled = !on;
+      btnShot.disabled = !on;
+    }
+
+    // ===== Camera =====
+    async function startCamera(){
+      try{
+        setPill('카메라 여는 중…', 'idle');
+        setBadge('카메라를 여는 중입니다…');
+        showOverlay('…', '카메라를 준비 중입니다');
+        clearResult();
+
+        stopStream();
+
+        const constraints = {
+          audio: false,
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        };
+
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+
+        // iOS: 사용자 클릭 이후 play 필요 + playsinline/muted 필수
+        await video.play();
+
+        // 전면은 미러, 후면은 미러 해제
+        video.style.transform = (facingMode === 'user') ? 'scaleX(-1)' : 'none';
+
+        hideOverlay();
+        setButtonsForCamera(true);
+
+        setPill(facingMode === 'user' ? '전면 카메라' : '후면 카메라', 'ok');
+        setBadge('자동촬영을 눌러 시작하세요');
+
+        micro.textContent = isIOS
+          ? 'iPhone Safari에서 동작합니다. 저장은 “새 탭 → 길게 눌러 사진 저장”이 가장 확실합니다.'
+          : '브라우저에서 바로 촬영/선택/합성 후 다운로드가 가능합니다.';
+
+        updateUI();
+      }catch(err){
+        console.error(err);
+        hideOverlay();
+        setPill('카메라 오류', 'bad');
+        setBadge('카메라를 열 수 없습니다');
+        alert(
+          '카메라를 열 수 없습니다.\n\n' +
+          '체크사항:\n' +
+          '1) iPhone은 Safari 권장\n' +
+          '2) 카메라 권한 허용\n' +
+          '3) HTTPS(GitHub Pages)에서 접속\n'
+        );
+      }
+    }
+
+    async function switchCamera(){
+      if(autoRunning) return;
+      facingMode = (facingMode === 'user') ? 'environment' : 'user';
+      await startCamera();
+    }
+
+    // ===== Capture =====
+    function captureFrameToDataURL(){
+      const w = video.videoWidth || 1280;
+      const h = video.videoHeight || 720;
+
+      capCanvas.width = w;
+      capCanvas.height = h;
+
+      const ctx = capCanvas.getContext('2d');
+
+      // 전면은 저장도 미러로(거울감성). 후면은 그대로.
+      if(facingMode === 'user'){
+        ctx.save();
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, 0, 0, w, h);
+        ctx.restore();
+      }else{
+        ctx.drawImage(video, 0, 0, w, h);
+      }
+
+      return capCanvas.toDataURL('image/jpeg', 0.92);
+    }
+
+    function manualShot(){
+      if(!stream) return;
+      if(shots.length >= 8) return;
+
+      clearResult();
+      shots.push(captureFrameToDataURL());
+
+      if(shots.length === 8){
+        setBadge('촬영 완료! 이제 4장을 선택하세요');
+        setPill('선택 단계', 'ok');
+      }else{
+        setBadge(`촬영 ${shots.length}/8`);
+      }
+
+      renderThumbs();
+      updateUI();
+    }
+
+    async function autoShoot8(){
+      if(!stream) return;
+      if(autoRunning) return;
+
+      // 자동촬영은 깔끔하게 새로 시작하도록(원하면 이 부분만 제거 가능)
+      if(shots.length > 0){
+        const ok = confirm('이미 촬영된 사진이 있습니다. 초기화 후 자동촬영을 시작할까요?');
+        if(!ok) return;
+        resetAll();
+      }
+
+      autoRunning = true;
+      clearResult();
+
+      // 버튼 잠금
+      btnAuto.disabled = true;
+      btnShot.disabled = true;
+      btnSwitch.disabled = true;
+      btnMake.disabled = true;
+      btnReset.disabled = true;
+
+      try{
+        setPill('자동촬영 중', 'idle');
+        setBadge('곧 촬영이 시작됩니다');
+
+        // 카운트다운
+        for(let t=3; t>=1; t--){
+          showOverlay(String(t), '자동촬영을 시작합니다');
+          await sleep(700);
+        }
+        showOverlay('찰칵!', '8장을 연속으로 촬영합니다');
+        await sleep(450);
+
+        hideOverlay();
+
+        // 간격 (iOS에서 너무 빠르면 프레임이 깨질 수 있어 1100ms 권장)
+        const interval = 10000;
+
+        for(let i=0; i<8; i++){
+          setBadge(`자동촬영 ${i+1}/8`);
+          shots.push(captureFrameToDataURL());
+          renderThumbs();
+          updateUI();
+          await sleep(interval);
+        }
+
+        setBadge('촬영 완료! 이제 4장을 선택하세요');
+        setPill('선택 단계', 'ok');
+      }finally{
+        autoRunning = false;
+
+        // 버튼 복구
+        btnAuto.disabled = false;
+        btnShot.disabled = false;
+        btnSwitch.disabled = false;
+        btnReset.disabled = false;
+
+        updateUI();
+      }
+    }
+
+    // ===== Thumbs / Selection =====
+    function renderThumbs(){
+      grid.innerHTML = '';
+
+      for(let i=0; i<8; i++){
+        const cell = document.createElement('button');
+        cell.type = 'button';
+        cell.className = 'thumb';
+        cell.dataset.index = i;
+
+        // 번호 뱃지(1~8)
+        const num = document.createElement('div');
+        num.className = 'thumbNum';
+        num.textContent = i + 1;
+
+        // 선택 순서 뱃지(1~4)
+        const order = document.createElement('div');
+        order.className = 'thumbOrder';
+        order.textContent = selected.get(i) || '';
+        if(!selected.has(i)) order.classList.add('hide');
+
+        if(shots[i]){
+          const img = document.createElement('img');
+          img.src = shots[i];
+          img.alt = `shot ${i+1}`;
+          cell.appendChild(img);
+        }else{
+          const ph = document.createElement('div');
+          ph.className = 'placeholder';
+          ph.textContent = '—';
+          cell.appendChild(ph);
+          cell.disabled = true;
+        }
+
+        cell.appendChild(num);
+        cell.appendChild(order);
+
+        if(selected.has(i)) cell.classList.add('selected');
+
+        cell.addEventListener('click', () => {
+          if(autoRunning) return;
+          if(shots.length < 8) return; // 8장 촬영 후에만 선택
+          clearResult();
+
+          if(selected.has(i)){
+            // 선택 해제 후, 순서 재정렬
+            selected.delete(i);
+            // 남은 걸 순서대로 1..n 다시 부여(사용자 경험 깔끔)
+            const keep = Array.from(selected.keys()).sort((a,b)=>a-b);
+            selected.clear();
+            keep.forEach((idx, k) => selected.set(idx, k+1));
+          }else{
+            if(selected.size >= 4) return;
+            selected.set(i, selected.size + 1);
+          }
+
+          renderThumbs();
+          updateUI();
+        });
+
+        grid.appendChild(cell);
+      }
+    }
+
+    // ===== Collage =====
+    function loadImage(src){
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+    }
+
+    async function makeCollage(){
+      if(!(shots.length === 8 && selected.size === 4)) return;
+
+      clearResult();
+      setPill('합성 중…', 'idle');
+      setBadge('선택한 4장을 합성하는 중입니다…');
+      showOverlay('…', '합성 중');
+
+      // 결과(세로형)
+      const W = 1200;
+      const H = 1800;
+      outCanvas.width = W;
+      outCanvas.height = H;
+      const ctx = outCanvas.getContext('2d');
+
+      // 배경(감성 파랑)
+      ctx.fillStyle = '#0a0f24';
+      ctx.fillRect(0,0,W,H);
+
+      // 프레임 파라미터
+      const margin = 84;
+      const gap = 44;
+      const bottomSpace = 160;
+
+      const cellW = (W - margin*2 - gap) / 2;
+      const cellH = (H - margin*2 - gap - bottomSpace) / 2;
+
+      // 선택 순서대로 (1..4)
+      const ordered = Array.from(selected.entries())
+        .sort((a,b)=>a[1]-b[1])
+        .map(([idx]) => shots[idx]);
+
+      const imgs = [];
+      for(const src of ordered){
+        imgs.push(await loadImage(src));
+      }
+
+      // 카드 그림자 느낌
+      function drawCard(x,y,w,h){
+        ctx.save();
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
+        ctx.fillRect(x-10, y-10, w+20, h+20);
+        ctx.fillStyle = 'rgba(0,0,0,0.18)';
+        ctx.fillRect(x, y, w, h);
+        ctx.restore();
+      }
+
+      for(let i=0;i<4;i++){
+        const r = Math.floor(i/2);
+        const c = i%2;
+        const x = margin + c*(cellW + gap);
+        const y = margin + r*(cellH + gap);
+
+        drawCard(x,y,cellW,cellH);
+
+        const img = imgs[i];
+        const iw = img.width, ih = img.height;
+        const scale = Math.max(cellW/iw, cellH/ih); // cover
+        const dw = iw*scale;
+        const dh = ih*scale;
+        const dx = x + (cellW - dw)/2;
+        const dy = y + (cellH - dh)/2;
+
+        ctx.drawImage(img, dx, dy, dw, dh);
+      }
+
+      // 하단 타이틀/날짜
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,255,255,0.88)';
+      ctx.font = '700 54px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans KR"';
+      ctx.fillText('오늘의 인생네컷', W/2, H - 92);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.60)';
+      ctx.font = '400 28px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans KR"';
+      ctx.fillText(new Date().toLocaleDateString('ko-KR'), W/2, H - 48);
+
+      // Blob 생성
+      const blob = await new Promise(res => outCanvas.toBlob(res, 'image/jpeg', 0.92));
+      resultBlobUrl = URL.createObjectURL(blob);
+      resultImg.src = resultBlobUrl;
+      result.classList.add('show');
+
+      hideOverlay();
+      setPill('합성 완료', 'ok');
+      setBadge('합성이 완료되었습니다! 저장하기를 눌러주세요');
+      btnSave.disabled = false;
+
+      if(isIOS){
+        resultHint.textContent =
+          'iPhone(Safari)에서는 “저장하기”를 누르면 이미지가 새 탭으로 열릴 수 있습니다. 그때 이미지를 길게 눌러 “사진에 저장”을 선택하세요.';
+      }else{
+        resultHint.textContent = '“저장하기”를 누르면 합성 이미지가 다운로드됩니다.';
+      }
+    }
+
+    function saveResult(){
+      if(!resultBlobUrl) return;
+
+      // 다운로드 시도
+      try{
+        const a = document.createElement('a');
+        a.href = resultBlobUrl;
+        a.download = 'inseangnecut.jpg';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+
+        // iOS fallback: 새 탭
+        if(isIOS){
+          window.open(resultBlobUrl, '_blank');
+        }
+      }catch(e){
+        window.open(resultBlobUrl, '_blank');
+      }
+    }
+
+    // ===== Events =====
+    btnStart.addEventListener('click', startCamera);
+    btnSwitch.addEventListener('click', switchCamera);
+    btnAuto.addEventListener('click', autoShoot8);
+    btnShot.addEventListener('click', manualShot);
+    btnReset.addEventListener('click', resetAll);
+    btnMake.addEventListener('click', makeCollage);
+    btnSave.addEventListener('click', saveResult);
+
+    window.addEventListener('beforeunload', () => stopStream());
+
+    // 초기 상태
+    renderThumbs();
+    updateUI();
+    setPill('대기중', 'idle');
+    setButtonsForCamera(false);
+    hideOverlay();
+  </script>
+</body>
+</html>
